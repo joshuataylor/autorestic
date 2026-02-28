@@ -16,7 +16,13 @@ var checkCmd = &cobra.Command{
 		CheckErr(err)
 		defer lock.Unlock()
 
-		CheckErr(internal.CheckConfig())
+		selected, err := internal.GetAllOrSelected(cmd, true)
+		if err != nil {
+			// No --backend or --all flags given -- check everything
+			CheckErr(internal.CheckConfig())
+		} else {
+			CheckErr(internal.CheckBackends(selected))
+		}
 
 		colors.Success.Println("Everything is fine.")
 	},
@@ -24,4 +30,5 @@ var checkCmd = &cobra.Command{
 
 func init() {
 	rootCmd.AddCommand(checkCmd)
+	internal.AddFlagsToCommand(checkCmd, true)
 }

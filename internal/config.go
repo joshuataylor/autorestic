@@ -219,6 +219,27 @@ func CheckConfig() error {
 	return nil
 }
 
+func CheckBackends(backends []string) error {
+	c := GetConfig()
+	if c == nil {
+		return fmt.Errorf("config could not be loaded/found")
+	}
+	if !CheckIfResticIsCallable() {
+		return fmt.Errorf(`%s was not found. Install either with "autorestic install" or manually`, flags.RESTIC_BIN)
+	}
+	for _, name := range backends {
+		backend, ok := c.Backends[name]
+		if !ok {
+			return fmt.Errorf("invalid backend \"%s\"", name)
+		}
+		backend.name = name
+		if err := backend.validate(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func GetAllOrSelected(cmd *cobra.Command, backends bool) ([]string, error) {
 	var list []string
 	if backends {
@@ -273,9 +294,49 @@ func AddFlagsToCommand(cmd *cobra.Command, backend bool) {
 	cmd.PersistentFlags().BoolP("all", "a", false, usage)
 	if backend {
 		cmd.PersistentFlags().StringSliceP("backend", "b", []string{}, "select backends")
+		cmd.RegisterFlagCompletionFunc("backend", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+			c := getConfigForCompletion(cmd)
+			if c == nil {
+				return nil, cobra.ShellCompDirectiveNoFileComp
+			}
+			names := make([]string, 0, len(c.Backends))
+			for name := range c.Backends {
+				names = append(names, name)
+			}
+			return names, cobra.ShellCompDirectiveNoFileComp
+		})
 	} else {
 		cmd.PersistentFlags().StringSliceP("location", "l", []string{}, "select locations")
+		cmd.RegisterFlagCompletionFunc("location", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+			c := getConfigForCompletion(cmd)
+			if c == nil {
+				return nil, cobra.ShellCompDirectiveNoFileComp
+			}
+			names := make([]string, 0, len(c.Locations))
+			for name := range c.Locations {
+				names = append(names, name)
+			}
+			return names, cobra.ShellCompDirectiveNoFileComp
+		})
 	}
+}
+
+// getConfigForCompletion loads config without calling os.Exit on failure,
+// so shell completion degrades gracefully to no suggestions. It reads the
+// --config flag directly from the command since Cobra's OnInitialize may
+// not have processed it yet during completion.
+func getConfigForCompletion(cmd *cobra.Command) *Config {
+	if cfgFile, _ := cmd.Root().PersistentFlags().GetString("config"); cfgFile != "" {
+		viper.SetConfigFile(cfgFile)
+	}
+	if err := viper.ReadInConfig(); err != nil {
+		return nil
+	}
+	var c Config
+	if err := viper.UnmarshalExact(&c); err != nil {
+		return nil
+	}
+	return &c
 }
 
 func (c *Config) SaveConfig() error {
