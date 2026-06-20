@@ -23,15 +23,29 @@ autorestic backup-details -l foo -l bar
 
 ## Listing files
 
-The `--files` flag lists every item grouped by whether it is new, modified, or
-unchanged compared to the latest snapshot in the backend.
+The `--files` flag lists every file with its size, largest first, tagged with
+whether it is new, modified, or unchanged compared to the latest snapshot in the
+backend. New and modified items are what a real backup would add or update;
+unchanged items already exist in the repository.
 
 ```bash
 autorestic backup-details -l foo --files
 ```
 
-New and modified items are what a real backup would add or update; unchanged
-items already exist in the repository.
+```text
+  1.000 MiB  [unchanged]  /data/big.bin
+  4.000 KiB  [unchanged]  /data/sub/small.dat
+       32 B  [modified]   /data/keep.txt
+       11 B  [new]        /data/new.txt
+
+Total: 1.004 MiB across 4 files
+```
+
+For local locations the sizes come from the files on disk, so every file has a
+size (including unchanged ones). For Docker volume locations the host cannot see
+inside the volume, so sizes fall back to what restic reports and are only shown
+for new and modified files. Directories are not listed, as restic does not
+report a meaningful directory size during a dry run.
 
 ## Specific location
 

@@ -410,9 +410,14 @@ func (l Location) BackupDetails(specificBackend string, listFiles bool) error {
 	cmd = append(cmd, combineAllOptions("backup", l, backend)...)
 	cmd = append(cmd, "--tag", l.getLocationTags())
 
+	cwd, _ := GetPathRelativeToConfig(".")
 	var out string
 	switch t {
 	case TypeLocal:
+		// Pass the same paths Backup() uses so restic matches the parent
+		// snapshot correctly (new vs modified vs unchanged). These are usually
+		// absolute, which also makes the item paths restic reports back
+		// stat-able for accurate sizes (see resolveFileSize).
 		for _, from := range l.From {
 			path, err := GetPathRelativeToConfig(from)
 			if err != nil {
@@ -420,7 +425,7 @@ func (l Location) BackupDetails(specificBackend string, listFiles bool) error {
 			}
 			cmd = append(cmd, path)
 		}
-		_, out, err = ExecuteResticCommand(ExecuteOptions{Envs: env}, cmd...)
+		_, out, err = ExecuteResticCommand(ExecuteOptions{Envs: env, Dir: cwd}, cmd...)
 	case TypeVolume:
 		if !CheckIfVolumeExists(l.From[0]) {
 			return fmt.Errorf("volume \"%s\" does not exist", l.From[0])
@@ -433,10 +438,10 @@ func (l Location) BackupDetails(specificBackend string, listFiles bool) error {
 		return err
 	}
 
-	// restic emits one JSON object per line; collect per-item actions and the
+	// restic emits one JSON object per line; collect per-item entries and the
 	// final summary. Non-JSON lines (if any) are ignored.
 	var summary resticBackupMessage
-	groups := map[string][]string{}
+	var files []detailFile
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || line[0] != '{' {
@@ -450,28 +455,19 @@ func (l Location) BackupDetails(specificBackend string, listFiles bool) error {
 		case "summary":
 			summary = msg
 		case "verbose_status":
-			if listFiles && msg.Action != "" {
-				groups[msg.Action] = append(groups[msg.Action], msg.Item)
+			// Only real file changes carry a path; "scan_finished" and other
+			// status actions have an empty item. Directories are reported with a
+			// trailing slash, and restic's size for them is only the tree blob
+			// (not the contents), so skip them and list files only.
+			isFileAction := msg.Action == "new" || msg.Action == "modified" || msg.Action == "unchanged"
+			if listFiles && isFileAction && msg.Item != "" && !strings.HasSuffix(msg.Item, "/") {
+				files = append(files, l.resolveFileSize(t, msg))
 			}
 		}
 	}
 
 	if listFiles {
-		// "new" and "modified" are the interesting changes; "unchanged" items
-		// already exist in the repository.
-		for _, action := range []string{"new", "modified", "unchanged"} {
-			items := groups[action]
-			if len(items) == 0 {
-				continue
-			}
-			sort.Strings(items)
-			title := strings.ToUpper(action[:1]) + action[1:]
-			colors.Secondary.Printf("\n%s (%d):\n", title, len(items))
-			for _, item := range items {
-				colors.Body.Printf("  %s\n", item)
-			}
-		}
-		colors.Body.Println("")
+		printFileSizes(files)
 	}
 
 	colors.PrintDescription("New files", fmt.Sprint(summary.FilesNew))
@@ -481,6 +477,80 @@ func (l Location) BackupDetails(specificBackend string, listFiles bool) error {
 	colors.PrintDescription("Total size", humanizeBytes(summary.TotalBytesProcessed))
 	colors.Success.Println("Done")
 	return nil
+}
+
+// detailFile is a single file reported by a dry-run backup, with its size.
+type detailFile struct {
+	path    string
+	action  string
+	size    uint64
+	hasSize bool
+}
+
+// resolveFileSize determines a file's size. For local locations it stats the
+// real file on disk, so every file has a size (including unchanged files, which
+// restic itself does not report a size for). For volume locations the host
+// cannot see inside the container, so it falls back to the size restic reports,
+// which is only present for new and modified files.
+func (l Location) resolveFileSize(t LocationType, msg resticBackupMessage) detailFile {
+	f := detailFile{path: msg.Item, action: msg.Action}
+	if t == TypeLocal {
+		if info, err := os.Stat(msg.Item); err == nil {
+			f.size = uint64(info.Size())
+			f.hasSize = true
+			return f
+		}
+	}
+	// Fallback: restic only emits data_size for new/modified items.
+	if msg.DataSize > 0 || msg.Action == "new" || msg.Action == "modified" {
+		f.size = msg.DataSize
+		f.hasSize = true
+	}
+	return f
+}
+
+// printFileSizes prints the files sorted by size, largest first, followed by a
+// total. Files whose size is unknown are listed last with a placeholder.
+func printFileSizes(files []detailFile) {
+	if len(files) == 0 {
+		colors.Body.Println("\nNo files to back up.")
+		return
+	}
+	sort.Slice(files, func(i, j int) bool {
+		if files[i].hasSize != files[j].hasSize {
+			return files[i].hasSize // known sizes first
+		}
+		if files[i].size != files[j].size {
+			return files[i].size > files[j].size // largest first
+		}
+		return files[i].path < files[j].path
+	})
+
+	// Right-align the size column for readability.
+	const unknown = "-"
+	width := 0
+	for _, f := range files {
+		s := unknown
+		if f.hasSize {
+			s = humanizeBytes(f.size)
+		}
+		if len(s) > width {
+			width = len(s)
+		}
+	}
+
+	var total uint64
+	fmt.Println()
+	for _, f := range files {
+		size := unknown
+		if f.hasSize {
+			size = humanizeBytes(f.size)
+			total += f.size
+		}
+		// Pad the action column to the widest tag ("[unchanged]" == 11 chars).
+		colors.Body.Printf("  %*s  %-11s  %s\n", width, size, "["+f.action+"]", f.path)
+	}
+	colors.Secondary.Printf("\nTotal: %s across %d files\n\n", humanizeBytes(total), len(files))
 }
 
 func (l Location) Forget(prune bool, dry bool) error {
