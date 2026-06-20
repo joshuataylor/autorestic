@@ -333,6 +333,80 @@ after:
 	return errors
 }
 
+// BackupDetails runs a dry-run backup so the source can be measured without
+// writing anything to the backend. It reports how many files and how much data
+// restic would process after applying all options (excludes, exclude-file,
+// etc.), which is handy for testing exclusions before a real backup.
+func (l Location) BackupDetails(specificBackend string) error {
+	colors.PrimaryPrint("  Details for location \"%s\"  ", l.name)
+	t, err := l.getType()
+	if err != nil {
+		return err
+	}
+	if err := l.validate(); err != nil {
+		return err
+	}
+
+	// The processed size is the same regardless of backend (it depends on the
+	// source), so a single backend is enough. Use the requested one if given.
+	var to string
+	if specificBackend == "" {
+		to = l.To[0]
+	} else if l.hasBackend(specificBackend) {
+		to = specificBackend
+	} else {
+		return fmt.Errorf("location \"%s\" has no backend \"%s\"", l.name, specificBackend)
+	}
+
+	backend, _ := GetBackend(to)
+	colors.Secondary.Printf("Backend: %s\n", backend.name)
+	env, err := backend.getEnv()
+	if err != nil {
+		return err
+	}
+
+	cmd := []string{"backup", "--dry-run"}
+	cmd = append(cmd, combineAllOptions("backup", l, backend)...)
+	cmd = append(cmd, "--tag", l.getLocationTags())
+
+	var out string
+	switch t {
+	case TypeLocal:
+		for _, from := range l.From {
+			path, err := GetPathRelativeToConfig(from)
+			if err != nil {
+				return err
+			}
+			cmd = append(cmd, path)
+		}
+		_, out, err = ExecuteResticCommand(ExecuteOptions{Envs: env}, cmd...)
+	case TypeVolume:
+		if !CheckIfVolumeExists(l.From[0]) {
+			return fmt.Errorf("volume \"%s\" does not exist", l.From[0])
+		}
+		cmd = append(cmd, "/data")
+		_, out, err = backend.ExecDocker(l, cmd)
+	}
+	if err != nil {
+		colors.Error.Println(out)
+		return err
+	}
+
+	md := metadata.ExtractMetadataFromBackupLog(out)
+	files := md.Processed.Files
+	if files == "" {
+		files = "0"
+	}
+	size := md.Processed.Size
+	if size == "" {
+		size = "unknown"
+	}
+	colors.PrintDescription("Files", files)
+	colors.PrintDescription("Size", size)
+	colors.Success.Println("Done")
+	return nil
+}
+
 func (l Location) Forget(prune bool, dry bool) error {
 	colors.PrimaryPrint("Forgetting for location \"%s\"", l.name)
 
