@@ -23,6 +23,8 @@ exclusions before running a real backup.`,
 		CheckErr(err)
 		defer lock.Unlock()
 
+		listFiles, _ := cmd.Flags().GetBool("files")
+
 		selected, err := internal.GetAllOrSelected(cmd, false)
 		CheckErr(err)
 
@@ -34,7 +36,7 @@ exclusions before running a real backup.`,
 				specificBackend = splitted[1]
 			}
 			location, _ := internal.GetLocation(splitted[0])
-			if err := location.BackupDetails(specificBackend); err != nil {
+			if err := location.BackupDetails(specificBackend, listFiles); err != nil {
 				colors.Error.Printf("%s\n\n", err)
 				errors++
 			}
@@ -48,4 +50,5 @@ exclusions before running a real backup.`,
 func init() {
 	rootCmd.AddCommand(backupDetailsCmd)
 	internal.AddFlagsToCommand(backupDetailsCmd, false)
+	backupDetailsCmd.Flags().Bool("files", false, "list every file grouped by new/modified/unchanged")
 }

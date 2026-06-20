@@ -1,11 +1,13 @@
 package internal
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/ioutil"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -333,11 +335,45 @@ after:
 	return errors
 }
 
+// resticBackupMessage is a single line of restic's `backup --json` output. Both
+// the per-item "verbose_status" messages and the final "summary" message are
+// decoded into this struct; only the fields relevant to each type are populated.
+type resticBackupMessage struct {
+	MessageType string `json:"message_type"`
+	// verbose_status
+	Action   string `json:"action"`
+	Item     string `json:"item"`
+	DataSize uint64 `json:"data_size"`
+	// summary
+	FilesNew            uint64 `json:"files_new"`
+	FilesChanged        uint64 `json:"files_changed"`
+	FilesUnmodified     uint64 `json:"files_unmodified"`
+	TotalFilesProcessed uint64 `json:"total_files_processed"`
+	TotalBytesProcessed uint64 `json:"total_bytes_processed"`
+}
+
+// humanizeBytes formats a byte count using binary (IEC) units, matching the
+// style restic itself uses (e.g. "1.000 MiB").
+func humanizeBytes(b uint64) string {
+	const unit = 1024
+	if b < unit {
+		return fmt.Sprintf("%d B", b)
+	}
+	div, exp := uint64(unit), 0
+	for n := b / unit; n >= unit; n /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.3f %ciB", float64(b)/float64(div), "KMGTPE"[exp])
+}
+
 // BackupDetails runs a dry-run backup so the source can be measured without
 // writing anything to the backend. It reports how many files and how much data
 // restic would process after applying all options (excludes, exclude-file,
-// etc.), which is handy for testing exclusions before a real backup.
-func (l Location) BackupDetails(specificBackend string) error {
+// etc.), which is handy for testing exclusions before a real backup. When
+// listFiles is set, it also prints every item grouped by whether it is new,
+// modified, or unchanged compared to the latest snapshot in the backend.
+func (l Location) BackupDetails(specificBackend string, listFiles bool) error {
 	colors.PrimaryPrint("  Details for location \"%s\"  ", l.name)
 	t, err := l.getType()
 	if err != nil {
@@ -347,8 +383,9 @@ func (l Location) BackupDetails(specificBackend string) error {
 		return err
 	}
 
-	// The processed size is the same regardless of backend (it depends on the
-	// source), so a single backend is enough. Use the requested one if given.
+	// New vs unchanged is decided against a backend's latest snapshot, so unlike
+	// the processed size this can differ per backend. Use the requested one if
+	// given, otherwise the first.
 	var to string
 	if specificBackend == "" {
 		to = l.To[0]
@@ -365,7 +402,11 @@ func (l Location) BackupDetails(specificBackend string) error {
 		return err
 	}
 
-	cmd := []string{"backup", "--dry-run"}
+	cmd := []string{"backup", "--dry-run", "--json"}
+	if listFiles {
+		// verbose=2 makes restic emit a verbose_status line per item.
+		cmd = append(cmd, "--verbose=2")
+	}
 	cmd = append(cmd, combineAllOptions("backup", l, backend)...)
 	cmd = append(cmd, "--tag", l.getLocationTags())
 
@@ -392,17 +433,52 @@ func (l Location) BackupDetails(specificBackend string) error {
 		return err
 	}
 
-	md := metadata.ExtractMetadataFromBackupLog(out)
-	files := md.Processed.Files
-	if files == "" {
-		files = "0"
+	// restic emits one JSON object per line; collect per-item actions and the
+	// final summary. Non-JSON lines (if any) are ignored.
+	var summary resticBackupMessage
+	groups := map[string][]string{}
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || line[0] != '{' {
+			continue
+		}
+		var msg resticBackupMessage
+		if err := json.Unmarshal([]byte(line), &msg); err != nil {
+			continue
+		}
+		switch msg.MessageType {
+		case "summary":
+			summary = msg
+		case "verbose_status":
+			if listFiles && msg.Action != "" {
+				groups[msg.Action] = append(groups[msg.Action], msg.Item)
+			}
+		}
 	}
-	size := md.Processed.Size
-	if size == "" {
-		size = "unknown"
+
+	if listFiles {
+		// "new" and "modified" are the interesting changes; "unchanged" items
+		// already exist in the repository.
+		for _, action := range []string{"new", "modified", "unchanged"} {
+			items := groups[action]
+			if len(items) == 0 {
+				continue
+			}
+			sort.Strings(items)
+			title := strings.ToUpper(action[:1]) + action[1:]
+			colors.Secondary.Printf("\n%s (%d):\n", title, len(items))
+			for _, item := range items {
+				colors.Body.Printf("  %s\n", item)
+			}
+		}
+		colors.Body.Println("")
 	}
-	colors.PrintDescription("Files", files)
-	colors.PrintDescription("Size", size)
+
+	colors.PrintDescription("New files", fmt.Sprint(summary.FilesNew))
+	colors.PrintDescription("Changed files", fmt.Sprint(summary.FilesChanged))
+	colors.PrintDescription("Unchanged files", fmt.Sprint(summary.FilesUnmodified))
+	colors.PrintDescription("Total files", fmt.Sprint(summary.TotalFilesProcessed))
+	colors.PrintDescription("Total size", humanizeBytes(summary.TotalBytesProcessed))
 	colors.Success.Println("Done")
 	return nil
 }
