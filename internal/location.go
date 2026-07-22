@@ -367,14 +367,31 @@ func humanizeBytes(b uint64) string {
 	return fmt.Sprintf("%.3f %ciB", float64(b)/float64(div), "KMGTPE"[exp])
 }
 
+// BackupDetailsOptions controls what BackupDetails collects and prints.
+type BackupDetailsOptions struct {
+	ListFiles bool   // print the per-file list
+	Limit     int    // show only the N largest files (0 == no limit)
+	MinSize   uint64 // only list files at least this big (0 == no minimum)
+	Status    string // only list files with this action: new/modified/unchanged ("" == all)
+	JSON      bool   // emit machine-readable JSON instead of the formatted output
+}
+
+// wantsFiles reports whether the per-file list is needed. Any of the filters
+// implies it, since they only make sense against the list.
+func (o BackupDetailsOptions) wantsFiles() bool {
+	return o.ListFiles || o.Limit > 0 || o.MinSize > 0 || o.Status != ""
+}
+
 // BackupDetails runs a dry-run backup so the source can be measured without
 // writing anything to the backend. It reports how many files and how much data
 // restic would process after applying all options (excludes, exclude-file,
-// etc.), which is handy for testing exclusions before a real backup. When
-// listFiles is set, it also prints every item grouped by whether it is new,
-// modified, or unchanged compared to the latest snapshot in the backend.
-func (l Location) BackupDetails(specificBackend string, listFiles bool) error {
-	colors.PrimaryPrint("  Details for location \"%s\"  ", l.name)
+// etc.), which is handy for testing exclusions before a real backup. When a
+// file list is requested it also prints every file with its size, tagged as
+// new, modified, or unchanged compared to the latest snapshot in the backend.
+func (l Location) BackupDetails(specificBackend string, opts BackupDetailsOptions) error {
+	if !opts.JSON {
+		colors.PrimaryPrint("  Details for location \"%s\"  ", l.name)
+	}
 	t, err := l.getType()
 	if err != nil {
 		return err
@@ -396,14 +413,16 @@ func (l Location) BackupDetails(specificBackend string, listFiles bool) error {
 	}
 
 	backend, _ := GetBackend(to)
-	colors.Secondary.Printf("Backend: %s\n", backend.name)
+	if !opts.JSON {
+		colors.Secondary.Printf("Backend: %s\n", backend.name)
+	}
 	env, err := backend.getEnv()
 	if err != nil {
 		return err
 	}
 
 	cmd := []string{"backup", "--dry-run", "--json"}
-	if listFiles {
+	if opts.wantsFiles() {
 		// verbose=2 makes restic emit a verbose_status line per item.
 		cmd = append(cmd, "--verbose=2")
 	}
@@ -460,16 +479,23 @@ func (l Location) BackupDetails(specificBackend string, listFiles bool) error {
 			// trailing slash, and restic's size for them is only the tree blob
 			// (not the contents), so skip them and list files only.
 			isFileAction := msg.Action == "new" || msg.Action == "modified" || msg.Action == "unchanged"
-			if listFiles && isFileAction && msg.Item != "" && !strings.HasSuffix(msg.Item, "/") {
+			if opts.wantsFiles() && isFileAction && msg.Item != "" && !strings.HasSuffix(msg.Item, "/") {
 				files = append(files, l.resolveFileSize(t, msg))
 			}
 		}
 	}
 
-	if listFiles {
-		printFileSizes(files)
+	// Apply filters, then sort largest first.
+	files = filterFiles(files, opts)
+	sortFilesBySize(files)
+
+	if opts.JSON {
+		return printDetailsJSON(l.name, backend.name, summary, files, opts)
 	}
 
+	if opts.wantsFiles() {
+		printFileSizes(files, opts)
+	}
 	colors.PrintDescription("New files", fmt.Sprint(summary.FilesNew))
 	colors.PrintDescription("Changed files", fmt.Sprint(summary.FilesChanged))
 	colors.PrintDescription("Unchanged files", fmt.Sprint(summary.FilesUnmodified))
@@ -509,13 +535,28 @@ func (l Location) resolveFileSize(t LocationType, msg resticBackupMessage) detai
 	return f
 }
 
-// printFileSizes prints the files sorted by size, largest first, followed by a
-// total. Files whose size is unknown are listed last with a placeholder.
-func printFileSizes(files []detailFile) {
-	if len(files) == 0 {
-		colors.Body.Println("\nNo files to back up.")
-		return
+// filterFiles applies the status and minimum-size filters. Files whose size is
+// unknown (volume locations) are kept regardless of MinSize, since "cannot
+// measure" is not the same as "below the threshold".
+func filterFiles(files []detailFile, opts BackupDetailsOptions) []detailFile {
+	if opts.Status == "" && opts.MinSize == 0 {
+		return files
 	}
+	filtered := files[:0]
+	for _, f := range files {
+		if opts.Status != "" && f.action != opts.Status {
+			continue
+		}
+		if opts.MinSize > 0 && f.hasSize && f.size < opts.MinSize {
+			continue
+		}
+		filtered = append(filtered, f)
+	}
+	return filtered
+}
+
+// sortFilesBySize orders files largest first, with unknown sizes last.
+func sortFilesBySize(files []detailFile) {
 	sort.Slice(files, func(i, j int) bool {
 		if files[i].hasSize != files[j].hasSize {
 			return files[i].hasSize // known sizes first
@@ -525,11 +566,27 @@ func printFileSizes(files []detailFile) {
 		}
 		return files[i].path < files[j].path
 	})
+}
+
+// printFileSizes prints the (already filtered and sorted) files, capped at
+// opts.Limit, followed by a total across every matching file.
+func printFileSizes(files []detailFile, opts BackupDetailsOptions) {
+	if len(files) == 0 {
+		colors.Body.Println("\nNo matching files.")
+		return
+	}
+
+	shown := files
+	hidden := 0
+	if opts.Limit > 0 && len(files) > opts.Limit {
+		shown = files[:opts.Limit]
+		hidden = len(files) - opts.Limit
+	}
 
 	// Right-align the size column for readability.
 	const unknown = "-"
 	width := 0
-	for _, f := range files {
+	for _, f := range shown {
 		s := unknown
 		if f.hasSize {
 			s = humanizeBytes(f.size)
@@ -540,17 +597,80 @@ func printFileSizes(files []detailFile) {
 	}
 
 	var total uint64
-	fmt.Println()
 	for _, f := range files {
+		if f.hasSize {
+			total += f.size
+		}
+	}
+
+	fmt.Println()
+	for _, f := range shown {
 		size := unknown
 		if f.hasSize {
 			size = humanizeBytes(f.size)
-			total += f.size
 		}
 		// Pad the action column to the widest tag ("[unchanged]" == 11 chars).
 		colors.Body.Printf("  %*s  %-11s  %s\n", width, size, "["+f.action+"]", f.path)
 	}
+	if hidden > 0 {
+		colors.Faint.Printf("  ... %d more not shown\n", hidden)
+	}
 	colors.Secondary.Printf("\nTotal: %s across %d files\n\n", humanizeBytes(total), len(files))
+}
+
+// printDetailsJSON writes the summary and (optionally) file list as a single
+// compact JSON object, suitable for scripting. Filters and the limit are
+// applied to the files array so it matches what the formatted output would show.
+func printDetailsJSON(location, backend string, summary resticBackupMessage, files []detailFile, opts BackupDetailsOptions) error {
+	type fileJSON struct {
+		Path   string  `json:"path"`
+		Action string  `json:"action"`
+		Size   *uint64 `json:"size"` // null when the size is unknown
+	}
+	type detailsJSON struct {
+		Location string `json:"location"`
+		Backend  string `json:"backend"`
+		Summary  struct {
+			FilesNew        uint64 `json:"files_new"`
+			FilesChanged    uint64 `json:"files_changed"`
+			FilesUnmodified uint64 `json:"files_unmodified"`
+			TotalFiles      uint64 `json:"total_files"`
+			TotalBytes      uint64 `json:"total_bytes"`
+		} `json:"summary"`
+		Files []fileJSON `json:"files,omitempty"`
+	}
+
+	var payload detailsJSON
+	payload.Location = location
+	payload.Backend = backend
+	payload.Summary.FilesNew = summary.FilesNew
+	payload.Summary.FilesChanged = summary.FilesChanged
+	payload.Summary.FilesUnmodified = summary.FilesUnmodified
+	payload.Summary.TotalFiles = summary.TotalFilesProcessed
+	payload.Summary.TotalBytes = summary.TotalBytesProcessed
+
+	if opts.wantsFiles() {
+		limited := files
+		if opts.Limit > 0 && len(files) > opts.Limit {
+			limited = files[:opts.Limit]
+		}
+		payload.Files = make([]fileJSON, 0, len(limited))
+		for _, f := range limited {
+			entry := fileJSON{Path: f.path, Action: f.action}
+			if f.hasSize {
+				size := f.size
+				entry.Size = &size
+			}
+			payload.Files = append(payload.Files, entry)
+		}
+	}
+
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(encoded))
+	return nil
 }
 
 func (l Location) Forget(prune bool, dry bool) error {

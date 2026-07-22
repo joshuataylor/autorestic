@@ -1,7 +1,7 @@
 # Backup Details
 
 ```bash
-autorestic backup-details [-l, --location] [-a, --all] [--files]
+autorestic backup-details [-l, --location] [-a, --all] [--files] [--limit N] [--min-size SIZE] [--status STATUS] [--json]
 ```
 
 Shows how many files and how much data a location contains, and how that
@@ -46,6 +46,51 @@ size (including unchanged ones). For Docker volume locations the host cannot see
 inside the volume, so sizes fall back to what restic reports and are only shown
 for new and modified files. Directories are not listed, as restic does not
 report a meaningful directory size during a dry run.
+
+### Narrowing the list
+
+The list can be filtered. Each of these implies `--files`.
+
+- `--limit N` shows only the `N` largest files. The total still counts every matching file.
+- `--min-size SIZE` lists only files at least `SIZE` big, e.g. `--min-size 10M`. Units are binary (`K`, `M`, `G`, `T`; `1K` is 1024 bytes). Files whose size cannot be measured (unchanged files on a volume) are always shown.
+- `--status STATUS` limits the list to one of `new`, `modified` or `unchanged`.
+
+```bash
+# The 20 biggest files a backup would add or change
+autorestic backup-details -l foo --limit 20 --status new
+
+# Everything at least 100 MB, to find exclude candidates
+autorestic backup-details -l foo --min-size 100M
+```
+
+## JSON output
+
+`--json` emits the summary, and the file list when requested, as a single JSON
+object per location instead of the formatted text. Filters and `--limit` apply
+to the `files` array.
+
+```bash
+autorestic backup-details -l foo --files --min-size 10M --json
+```
+
+```json
+{
+  "location": "foo",
+  "backend": "myrepo",
+  "summary": {
+    "files_new": 1,
+    "files_changed": 1,
+    "files_unmodified": 3,
+    "total_files": 5,
+    "total_bytes": 2625579
+  },
+  "files": [
+    { "path": "/data/big.bin", "action": "unchanged", "size": 2097152 }
+  ]
+}
+```
+
+A file's `size` is `null` when it cannot be measured.
 
 ## Specific location
 

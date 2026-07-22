@@ -30,7 +30,7 @@ func getLock() *viper.Viper {
 				os.Exit(1)
 			}
 			file = path.Join(path.Dir(p), ".autorestic.lock.yml")
-			if !flags.CRON_LEAN {
+			if !flags.CRON_LEAN && !flags.JSON {
 				colors.Faint.Println("Using lock:\t", file)
 			}
 			lock.SetConfigFile(file)

@@ -50,13 +50,13 @@ func GetConfig() *Config {
 		once.Do(func() {
 			if err := viper.ReadInConfig(); err == nil {
 				absConfig, _ := filepath.Abs(viper.ConfigFileUsed())
-				if !flags.CRON_LEAN {
+				if !flags.CRON_LEAN && !flags.JSON {
 					colors.Faint.Println("Using config: \t", absConfig)
 				}
 				// Load env file
 				envFile := filepath.Join(filepath.Dir(absConfig), ".autorestic.env")
 				err = godotenv.Load(envFile)
-				if err == nil && !flags.CRON_LEAN {
+				if err == nil && !flags.CRON_LEAN && !flags.JSON {
 					colors.Faint.Println("Using env:\t", envFile)
 				}
 			} else {
