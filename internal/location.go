@@ -478,7 +478,9 @@ func (l Location) targetsChanged(t LocationType, backend Backend, env map[string
 			}
 			cmd = append(cmd, path)
 		}
-		_, out, err = ExecuteResticCommand(ExecuteOptions{Envs: env, Dir: cwd}, cmd...)
+		// Silent: this is an internal probe; its --verbose=2 JSON would otherwise
+		// flood the terminal under a global --verbose.
+		_, out, err = ExecuteResticCommand(ExecuteOptions{Envs: env, Dir: cwd, Silent: true}, cmd...)
 	case TypeVolume:
 		cmd = append(cmd, "/data")
 		_, out, err = backend.ExecDocker(l, cmd)
@@ -532,7 +534,9 @@ func (l Location) showChanges(t LocationType, backend Backend, env map[string]st
 	switch t {
 	case TypeLocal:
 		cwd, _ := GetPathRelativeToConfig(".")
-		_, out, err = ExecuteResticCommand(ExecuteOptions{Envs: env, Dir: cwd}, cmd...)
+		// Silent: we parse and reprint this ourselves; the raw --json stream would
+		// otherwise duplicate the output under a global --verbose.
+		_, out, err = ExecuteResticCommand(ExecuteOptions{Envs: env, Dir: cwd, Silent: true}, cmd...)
 	case TypeVolume:
 		_, out, err = backend.ExecDocker(l, cmd)
 	}
