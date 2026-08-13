@@ -165,8 +165,9 @@ func TestSaveConfigProducesReadableConfig(t *testing.T) {
 				To:   []string{"test"},
 				// ForgetOption & ConfigOption have previously marshalled in a way that
 				// can't get read correctly
-				ForgetOption: "foo",
-				CopyOption:   map[string][]string{"foo": {"bar"}},
+				ForgetOption:    "foo",
+				CopyOption:      map[string][]string{"foo": {"bar"}},
+				SkipIfUnchanged: true,
 			},
 		},
 		Backends: map[string]Backend{

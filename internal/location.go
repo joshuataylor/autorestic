@@ -56,6 +56,9 @@ type Location struct {
 	Options      Options              `mapstructure:"options,omitempty" yaml:"options,omitempty"`
 	ForgetOption LocationForgetOption `mapstructure:"forget,omitempty" yaml:"forget,omitempty"`
 	CopyOption   LocationCopy         `mapstructure:"copy,omitempty" yaml:"copy,omitempty"`
+	// SkipIfUnchanged omits creating a snapshot if it would be identical to the
+	// parent (restic's `--skip-if-unchanged`, requires restic >= 0.17.0).
+	SkipIfUnchanged bool `mapstructure:"skip-if-unchanged,omitempty" yaml:"skip-if-unchanged,omitempty"`
 }
 
 func GetLocation(name string) (Location, bool) {
@@ -170,7 +173,7 @@ func (l Location) getLocationTags() string {
 	return buildTag("location", l.name)
 }
 
-func (l Location) Backup(cron bool, dry bool, specificBackend string) []error {
+func (l Location) Backup(cron bool, dry bool, skipIfUnchanged bool, specificBackend string) []error {
 	var errors []error
 	var backends []string
 	colors.PrimaryPrint("  Backing up location \"%s\"  ", l.name)
@@ -233,6 +236,11 @@ func (l Location) Backup(cron bool, dry bool, specificBackend string) []error {
 		if dry {
 			cmd = append(cmd, "--dry-run")
 		}
+		// Skip snapshot creation when the location is unchanged. Honours both the
+		// CLI flag and the per-location config option.
+		if skipIfUnchanged || l.SkipIfUnchanged {
+			cmd = append(cmd, "--skip-if-unchanged")
+		}
 		cmd = append(cmd, "--tag", l.getLocationTags())
 		backupOptions := ExecuteOptions{
 			Envs: env,
@@ -275,6 +283,10 @@ func (l Location) Backup(cron bool, dry bool, specificBackend string) []error {
 			colors.Error.Println(out)
 			errors = append(errors, fmt.Errorf("%s@%s:\n%s%s", l.name, backend.name, out, err))
 			continue
+		}
+
+		if md.Skipped {
+			colors.Body.Println("Location unchanged, no snapshot created")
 		}
 
 		// Copy
@@ -792,7 +804,7 @@ func (l Location) RunCron() error {
 	now := time.Now()
 	if now.After(next) {
 		lock.SetCron(l.name, now.Unix())
-		errs := l.Backup(true, false, "")
+		errs := l.Backup(true, false, false, "")
 		if len(errs) > 0 {
 			return fmt.Errorf("Failed to backup location \"%s\":\n%w", l.name, errors.Join(errs...))
 		}

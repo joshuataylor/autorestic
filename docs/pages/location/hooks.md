@@ -73,6 +73,8 @@ Every type of metadata is appended with both the name of the backend associated 
 - `PROCESSED_FILES`
 - `PROCESSED_SIZE`
 - `PROCESSED_DURATION`
+- `SKIPPED` (`true`/`false`, whether snapshot creation was skipped via `skip-if-unchanged`)
+- `EXIT_CODE`
 
 #### Example
 

@@ -21,6 +21,7 @@ type BackupLogMetadata struct {
 	AddedSize        string
 	Processed        BackupLogMetadataProcessed
 	SnapshotID       string
+	Skipped          bool
 	ExitCode         string
 }
 
@@ -36,6 +37,7 @@ var extractors = []MetadatExtractor{
 	NewAddedExtractor(),
 	NewProcessedExtractor(),
 	NewSnapshotExtractor(),
+	NewSkippedExtractor(),
 }
 
 func ExtractMetadataFromBackupLog(log string) BackupLogMetadata {
@@ -68,6 +70,11 @@ func MakeEnvFromMetadata(metadata *BackupLogMetadata) map[string]string {
 	env[prefix+"PROCESSED_FILES"] = metadata.Processed.Files
 	env[prefix+"PROCESSED_SIZE"] = metadata.Processed.Size
 	env[prefix+"PROCESSED_DURATION"] = metadata.Processed.Duration
+	if metadata.Skipped {
+		env[prefix+"SKIPPED"] = "true"
+	} else {
+		env[prefix+"SKIPPED"] = "false"
+	}
 	env[prefix+"EXIT_CODE"] = metadata.ExitCode
 
 	return env

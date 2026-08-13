@@ -1,3 +1,7 @@
 {
-  "index": "Overview"
+  "index": "Overview",
+  "forget": "Forget/Prune",
+  "copy": "Copy",
+  "exclude": "Exclude",
+  "skip-if-unchanged": "Skip if unchanged"
 }

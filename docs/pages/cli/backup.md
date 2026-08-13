@@ -1,12 +1,16 @@
 # Backup
 
 ```bash
-autorestic backup [-l, --location] [-a, --all] [--dry-run]
+autorestic backup [-l, --location] [-a, --all] [--dry-run] [--skip-if-unchanged]
 ```
 
 Performs a backup of all locations if the `-a` flag is passed. To only backup some locations pass one or more `-l` or `--location` flags.
 
 The `--dry-run` flag will do a dry run showing what would have been deleted, but won't touch the actual data.
+
+The `--skip-if-unchanged` flag skips creating a snapshot when the source is identical to the parent snapshot, so identical snapshots don't pile up. Requires restic >= 0.17.0. The same behaviour can be set per location with the `skip-if-unchanged` option (see [Locations](/location)).
+
+> **Note** With absolute source paths, metadata changes on parent folders (`/`, `/home`) can still count as a change and produce a snapshot. Backing up relative paths avoids this.
 
 
 ```bash
