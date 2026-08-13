@@ -3,5 +3,6 @@
   "forget": "Forget/Prune",
   "copy": "Copy",
   "exclude": "Exclude",
-  "skip-if-unchanged": "Skip if unchanged"
+  "skip-if-unchanged": "Skip if unchanged",
+  "show-changes": "Show changes"
 }

@@ -168,6 +168,7 @@ func TestSaveConfigProducesReadableConfig(t *testing.T) {
 				ForgetOption:    "foo",
 				CopyOption:      map[string][]string{"foo": {"bar"}},
 				SkipIfUnchanged: true,
+				ShowChanges:     true,
 			},
 		},
 		Backends: map[string]Backend{

@@ -91,3 +91,42 @@ func TestBuildRestoreCommand(t *testing.T) {
 	expected := []string{"restore", "--target", "to", "--tag", "ar:location:foo", "snapshot", "options"}
 	assertSliceEqual(t, result, expected)
 }
+
+func TestPathWithinTargets(t *testing.T) {
+	targets := []string{"/Users/josh/.config", "/Users/josh/notes"}
+
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{"/Users/josh/.config/foo/settings.json", true}, // inside a target
+		{"/Users/josh/.config", true},                   // the target itself
+		{"/Users/josh/.config/", true},                  // target with restic's trailing slash
+		{"/Users/josh/notes/a.md", true},                // inside the other target
+		{"/Users/josh/", false},                         // ancestor: parent-dir metadata noise
+		{"/Users/", false},                              // ancestor
+		{"/Users/josh/.configuration/x", false},         // prefix look-alike, not actually inside
+		{"/etc/hosts", false},                           // unrelated
+	}
+	for _, c := range cases {
+		if got := pathWithinTargets(c.path, targets); got != c.want {
+			t.Errorf("pathWithinTargets(%q) = %v, want %v", c.path, got, c.want)
+		}
+	}
+}
+
+func TestDiffModifierLabel(t *testing.T) {
+	cases := map[string]string{
+		"+":  "added",
+		"-":  "removed",
+		"M":  "content modified",
+		"M?": "content (possible bitrot)",
+		"U":  "metadata only",
+		"T":  "type changed",
+	}
+	for mod, want := range cases {
+		if got := diffModifierLabel(mod); got != want {
+			t.Errorf("diffModifierLabel(%q) = %q, want %q", mod, got, want)
+		}
+	}
+}

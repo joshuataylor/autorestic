@@ -59,6 +59,19 @@ type Location struct {
 	// SkipIfUnchanged omits creating a snapshot if it would be identical to the
 	// parent (restic's `--skip-if-unchanged`, requires restic >= 0.17.0).
 	SkipIfUnchanged bool `mapstructure:"skip-if-unchanged,omitempty" yaml:"skip-if-unchanged,omitempty"`
+	// ShowChanges runs `restic diff` after a snapshot is created and prints what
+	// changed since the parent, so you can see what caused the new snapshot.
+	ShowChanges bool `mapstructure:"show-changes,omitempty" yaml:"show-changes,omitempty"`
+}
+
+// BackupOptions carries the per-run backup switches. It replaces a growing list
+// of positional booleans on Backup.
+type BackupOptions struct {
+	Cron            bool
+	Dry             bool
+	SkipIfUnchanged bool
+	ShowChanges     bool
+	SpecificBackend string
 }
 
 func GetLocation(name string) (Location, bool) {
@@ -173,7 +186,7 @@ func (l Location) getLocationTags() string {
 	return buildTag("location", l.name)
 }
 
-func (l Location) Backup(cron bool, dry bool, skipIfUnchanged bool, specificBackend string) []error {
+func (l Location) Backup(opts BackupOptions) []error {
 	var errors []error
 	var backends []string
 	colors.PrimaryPrint("  Backing up location \"%s\"  ", l.name)
@@ -209,13 +222,13 @@ func (l Location) Backup(cron bool, dry bool, skipIfUnchanged bool, specificBack
 	}
 
 	// Backup
-	if specificBackend == "" {
+	if opts.SpecificBackend == "" {
 		backends = l.To
 	} else {
-		if l.hasBackend(specificBackend) {
-			backends = []string{specificBackend}
+		if l.hasBackend(opts.SpecificBackend) {
+			backends = []string{opts.SpecificBackend}
 		} else {
-			errors = append(errors, fmt.Errorf("backup location \"%s\" has no backend \"%s\"", l.name, specificBackend))
+			errors = append(errors, fmt.Errorf("backup location \"%s\" has no backend \"%s\"", l.name, opts.SpecificBackend))
 			return errors
 		}
 	}
@@ -230,15 +243,15 @@ func (l Location) Backup(cron bool, dry bool, skipIfUnchanged bool, specificBack
 
 		cmd := []string{"backup"}
 		cmd = append(cmd, combineAllOptions("backup", l, backend)...)
-		if cron {
+		if opts.Cron {
 			cmd = append(cmd, "--tag", buildTag("cron"))
 		}
-		if dry {
+		if opts.Dry {
 			cmd = append(cmd, "--dry-run")
 		}
 		// Skip snapshot creation when the location is unchanged. Honours both the
 		// CLI flag and the per-location config option.
-		if skipIfUnchanged || l.SkipIfUnchanged {
+		if opts.SkipIfUnchanged || l.SkipIfUnchanged {
 			cmd = append(cmd, "--skip-if-unchanged")
 		}
 		cmd = append(cmd, "--tag", l.getLocationTags())
@@ -313,6 +326,14 @@ func (l Location) Backup(cron bool, dry bool, skipIfUnchanged bool, specificBack
 				}
 			}
 		}
+
+		// Show what changed since the parent snapshot, so an unexpected snapshot
+		// can be explained (e.g. only parent-directory metadata changed).
+		if (opts.ShowChanges || l.ShowChanges) && md.SnapshotID != "" && !opts.Dry {
+			if err := l.showChanges(t, backend, env, md); err != nil {
+				colors.Error.Println(err)
+			}
+		}
 	}
 
 	// After backup hooks
@@ -345,6 +366,141 @@ after:
 		colors.Success.Println("Done")
 	}
 	return errors
+}
+
+// resticDiffMessage is a single line of restic's `diff --json` output. Only the
+// per-item "change" messages are used here; the trailing "statistics" message is
+// ignored.
+type resticDiffMessage struct {
+	MessageType string `json:"message_type"` // "change" | "statistics"
+	Path        string `json:"path"`
+	Modifier    string `json:"modifier"`
+}
+
+// diffModifierLabel maps a restic diff modifier to a human label. See restic
+// cmd/restic/cmd_diff.go: "+" added, "-" removed, "M" content modified,
+// "U" metadata (mode/timestamps), "T" type changed, "?" probable bitrot.
+func diffModifierLabel(mod string) string {
+	switch {
+	case strings.Contains(mod, "+"):
+		return "added"
+	case strings.Contains(mod, "-"):
+		return "removed"
+	case strings.Contains(mod, "T"):
+		return "type changed"
+	case strings.Contains(mod, "M"):
+		if strings.Contains(mod, "?") {
+			return "content (possible bitrot)"
+		}
+		return "content modified"
+	case strings.Contains(mod, "U"):
+		return "metadata only"
+	default:
+		return mod
+	}
+}
+
+// resolvedTargets returns the absolute source paths restic backed up. They are
+// used to tell changes inside the backup target apart from parent-directory
+// metadata changes, which are the usual cause of an unexpected snapshot when
+// backing up absolute paths (restic issue #5575).
+func (l Location) resolvedTargets(t LocationType) []string {
+	if t == TypeVolume {
+		return []string{"/data"}
+	}
+	var targets []string
+	for _, from := range l.From {
+		if p, err := GetPathRelativeToConfig(from); err == nil {
+			targets = append(targets, filepath.Clean(p))
+		}
+	}
+	return targets
+}
+
+// pathWithinTargets reports whether a restic diff path is at or below one of the
+// backup targets, as opposed to an ancestor directory of a target.
+func pathWithinTargets(p string, targets []string) bool {
+	c := filepath.Clean(p)
+	for _, t := range targets {
+		if c == t || strings.HasPrefix(c, t+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+// showChanges runs `restic diff` between the parent snapshot and the one just
+// created, printing what changed. Changes outside the backup target (parent
+// directory metadata) are labelled so an unexpected snapshot can be explained.
+func (l Location) showChanges(t LocationType, backend Backend, env map[string]string, md metadata.BackupLogMetadata) error {
+	if md.ParentSnapshotID == "" {
+		colors.Body.Println("Initial snapshot -- nothing to compare against")
+		return nil
+	}
+
+	// --metadata makes restic report metadata-only changes ("U"), which are what
+	// trigger a snapshot when only a parent directory's mtime/mode changed.
+	cmd := []string{"diff", "--metadata", "--json", md.ParentSnapshotID, md.SnapshotID}
+	var out string
+	var err error
+	switch t {
+	case TypeLocal:
+		cwd, _ := GetPathRelativeToConfig(".")
+		_, out, err = ExecuteResticCommand(ExecuteOptions{Envs: env, Dir: cwd}, cmd...)
+	case TypeVolume:
+		_, out, err = backend.ExecDocker(l, cmd)
+	}
+	if err != nil {
+		colors.Error.Println(out)
+		return fmt.Errorf("could not diff snapshots %s..%s: %w", md.ParentSnapshotID, md.SnapshotID, err)
+	}
+
+	targets := l.resolvedTargets(t)
+	var changes []resticDiffMessage
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var msg resticDiffMessage
+		if err := json.Unmarshal([]byte(line), &msg); err != nil {
+			continue
+		}
+		if msg.MessageType == "change" {
+			changes = append(changes, msg)
+		}
+	}
+
+	colors.Secondary.Printf("Changed since parent snapshot %s:\n", md.ParentSnapshotID)
+	if len(changes) == 0 {
+		colors.Body.Println("  no path-level changes reported")
+		return nil
+	}
+
+	withinTarget := 0
+	for _, c := range changes {
+		if pathWithinTargets(c.Path, targets) {
+			withinTarget++
+		}
+	}
+
+	const maxLines = 100
+	for i, c := range changes {
+		if i >= maxLines {
+			colors.Faint.Printf("  ... and %d more (run: restic diff --metadata %s %s)\n", len(changes)-maxLines, md.ParentSnapshotID, md.SnapshotID)
+			break
+		}
+		note := ""
+		if !pathWithinTargets(c.Path, targets) {
+			note = "  (parent directory metadata, outside backup target)"
+		}
+		colors.Body.Printf("  %-3s %s [%s]%s\n", c.Modifier, c.Path, diffModifierLabel(c.Modifier), note)
+	}
+
+	if withinTarget == 0 {
+		colors.Body.Println("All changes are parent-directory metadata outside your target(s); the target contents are unchanged (restic issue #5575).")
+	}
+	return nil
 }
 
 // resticBackupMessage is a single line of restic's `backup --json` output. Both
@@ -804,7 +960,7 @@ func (l Location) RunCron() error {
 	now := time.Now()
 	if now.After(next) {
 		lock.SetCron(l.name, now.Unix())
-		errs := l.Backup(true, false, false, "")
+		errs := l.Backup(BackupOptions{Cron: true})
 		if len(errs) > 0 {
 			return fmt.Errorf("Failed to backup location \"%s\":\n%w", l.name, errors.Join(errs...))
 		}
