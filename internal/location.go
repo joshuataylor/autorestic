@@ -62,16 +62,22 @@ type Location struct {
 	// ShowChanges runs `restic diff` after a snapshot is created and prints what
 	// changed since the parent, so you can see what caused the new snapshot.
 	ShowChanges bool `mapstructure:"show-changes,omitempty" yaml:"show-changes,omitempty"`
+	// SkipIfTargetsUnchanged skips the backup when nothing inside the backup
+	// targets changed, ignoring parent-directory metadata. This is autorestic's
+	// workaround for restic's --skip-if-unchanged comparing the whole root tree
+	// (restic #5575), which makes it ineffective for absolute source paths.
+	SkipIfTargetsUnchanged bool `mapstructure:"skip-if-targets-unchanged,omitempty" yaml:"skip-if-targets-unchanged,omitempty"`
 }
 
 // BackupOptions carries the per-run backup switches. It replaces a growing list
 // of positional booleans on Backup.
 type BackupOptions struct {
-	Cron            bool
-	Dry             bool
-	SkipIfUnchanged bool
-	ShowChanges     bool
-	SpecificBackend string
+	Cron                   bool
+	Dry                    bool
+	SkipIfUnchanged        bool
+	SkipIfTargetsUnchanged bool
+	ShowChanges            bool
+	SpecificBackend        string
 }
 
 func GetLocation(name string) (Location, bool) {
@@ -239,6 +245,21 @@ func (l Location) Backup(opts BackupOptions) []error {
 		if err != nil {
 			errors = append(errors, err)
 			continue
+		}
+
+		// Autorestic-side "skip if unchanged" that ignores parent-directory
+		// metadata, working around restic's root-tree comparison (restic #5575).
+		// A dry-run decides whether anything inside the targets actually changed.
+		if (opts.SkipIfTargetsUnchanged || l.SkipIfTargetsUnchanged) && !opts.Dry {
+			changed, err := l.targetsChanged(t, backend, env)
+			if err != nil {
+				// Fall through and back up: better a redundant snapshot than a
+				// missed one if the check itself failed.
+				colors.Error.Println(err)
+			} else if !changed {
+				colors.Body.Println("Targets unchanged, skipping backup")
+				continue
+			}
 		}
 
 		cmd := []string{"backup"}
@@ -427,6 +448,71 @@ func pathWithinTargets(p string, targets []string) bool {
 		}
 	}
 	return false
+}
+
+// targetsChanged reports whether anything inside the backup targets changed
+// since the backend's latest snapshot, IGNORING metadata changes to parent
+// directories outside the targets. It runs a dry-run backup and inspects which
+// items restic would treat as new or modified. This is autorestic's workaround
+// for restic's --skip-if-unchanged comparing the whole root tree (restic #5575),
+// which makes it ineffective for absolute source paths.
+//
+// On any error it returns true (changed) so the caller backs up rather than
+// wrongly skipping.
+func (l Location) targetsChanged(t LocationType, backend Backend, env map[string]string) (bool, error) {
+	// Match the exact paths and options a real backup uses, so restic selects the
+	// same parent snapshot (parent matching is by --group-by host,paths).
+	cmd := []string{"backup", "--dry-run", "--json", "--verbose=2"}
+	cmd = append(cmd, combineAllOptions("backup", l, backend)...)
+	cmd = append(cmd, "--tag", l.getLocationTags())
+
+	cwd, _ := GetPathRelativeToConfig(".")
+	var out string
+	var err error
+	switch t {
+	case TypeLocal:
+		for _, from := range l.From {
+			path, err := GetPathRelativeToConfig(from)
+			if err != nil {
+				return true, err
+			}
+			cmd = append(cmd, path)
+		}
+		_, out, err = ExecuteResticCommand(ExecuteOptions{Envs: env, Dir: cwd}, cmd...)
+	case TypeVolume:
+		cmd = append(cmd, "/data")
+		_, out, err = backend.ExecDocker(l, cmd)
+	}
+	if err != nil {
+		return true, fmt.Errorf("could not check for changes: %s", out)
+	}
+
+	targets := l.resolvedTargets(t)
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var msg resticBackupMessage
+		if err := json.Unmarshal([]byte(line), &msg); err != nil {
+			continue
+		}
+		if msg.MessageType != "verbose_status" {
+			continue
+		}
+		// A new/modified item inside a target is a real change. Ancestor
+		// directories restic reports as "modified" fall outside the targets and
+		// are ignored -- they are the parent-metadata noise from #5575. A deletion
+		// inside a target bumps its containing directory's mtime, which restic
+		// reports as a modified item inside the target, so deletions are caught.
+		if msg.Action != "new" && msg.Action != "modified" {
+			continue
+		}
+		if pathWithinTargets(msg.Item, targets) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // showChanges runs `restic diff` between the parent snapshot and the one just

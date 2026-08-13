@@ -20,6 +20,7 @@ var backupCmd = &cobra.Command{
 		defer lock.Unlock()
 		dry, _ := cmd.Flags().GetBool("dry-run")
 		skipIfUnchanged, _ := cmd.Flags().GetBool("skip-if-unchanged")
+		skipIfTargetsUnchanged, _ := cmd.Flags().GetBool("skip-if-targets-unchanged")
 		showChanges, _ := cmd.Flags().GetBool("show-changes")
 
 		selected, err := internal.GetAllOrSelected(cmd, false)
@@ -34,10 +35,11 @@ var backupCmd = &cobra.Command{
 			}
 			location, _ := internal.GetLocation(splitted[0])
 			errs := location.Backup(internal.BackupOptions{
-				Dry:             dry,
-				SkipIfUnchanged: skipIfUnchanged,
-				ShowChanges:     showChanges,
-				SpecificBackend: specificBackend,
+				Dry:                    dry,
+				SkipIfUnchanged:        skipIfUnchanged,
+				SkipIfTargetsUnchanged: skipIfTargetsUnchanged,
+				ShowChanges:            showChanges,
+				SpecificBackend:        specificBackend,
 			})
 			for _, err := range errs {
 				colors.Error.Printf("%s\n\n", err)
@@ -55,5 +57,6 @@ func init() {
 	internal.AddFlagsToCommand(backupCmd, false)
 	backupCmd.Flags().Bool("dry-run", false, "do not write changes, show what would be affected")
 	backupCmd.Flags().Bool("skip-if-unchanged", false, "skip creating a snapshot if the location is unchanged since the last backup (requires restic >= 0.17.0)")
+	backupCmd.Flags().Bool("skip-if-targets-unchanged", false, "skip the backup when nothing inside the source targets changed, ignoring parent-directory metadata (works around restic #5575 for absolute paths)")
 	backupCmd.Flags().Bool("show-changes", false, "after a snapshot is created, print what changed since the parent snapshot (runs restic diff)")
 }

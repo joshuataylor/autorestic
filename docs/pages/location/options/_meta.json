@@ -4,5 +4,6 @@
   "copy": "Copy",
   "exclude": "Exclude",
   "skip-if-unchanged": "Skip if unchanged",
+  "skip-if-targets-unchanged": "Skip if targets unchanged",
   "show-changes": "Show changes"
 }
