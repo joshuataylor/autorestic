@@ -78,6 +78,13 @@ type BackupOptions struct {
 	SkipIfTargetsUnchanged bool
 	ShowChanges            bool
 	SpecificBackend        string
+	// NoCopy skips the copy-to-remote step for this run even when the location
+	// has a copy: block. The local snapshot is still created.
+	NoCopy bool
+	// Reconcile copies every snapshot the copy targets are missing (matched by the
+	// location tag), not just the one created this run, healing gaps left by
+	// --no-copy or missed runs. restic copy skips snapshots already present.
+	Reconcile bool
 }
 
 func GetLocation(name string) (Location, bool) {
@@ -323,29 +330,11 @@ func (l Location) Backup(opts BackupOptions) []error {
 			colors.Body.Println("Location unchanged, no snapshot created")
 		}
 
-		// Copy
-		if md.SnapshotID != "" {
-			for copyFrom, copyTo := range l.CopyOption {
-				b1, _ := GetBackend(copyFrom)
-				for _, copyToTarget := range copyTo {
-					b2, _ := GetBackend(copyToTarget)
-					colors.Secondary.Println("Copying " + copyFrom + " → " + copyToTarget)
-					env, _ := b1.getEnv()
-					env2, _ := b2.getEnv()
-					// Add the second repo to the env with a "2" suffix
-					for k, v := range env2 {
-						env[k+"2"] = v
-					}
-					_, out, err := ExecuteResticCommand(ExecuteOptions{
-						Envs: env,
-					}, "copy", md.SnapshotID)
-
-					if err != nil {
-						colors.Error.Println(out)
-						errors = append(errors, err)
-					}
-				}
-			}
+		// Copy the snapshot just created. Skipped when --no-copy is set, or when
+		// --reconcile is set: reconcile copies the whole location tag once after the
+		// backends loop, which subsumes this single-snapshot copy.
+		if md.SnapshotID != "" && !opts.NoCopy && !opts.Reconcile {
+			errors = append(errors, l.Copy(md.SnapshotID)...)
 		}
 
 		// Show what changed since the parent snapshot, so an unexpected snapshot
@@ -355,6 +344,14 @@ func (l Location) Backup(opts BackupOptions) []error {
 				colors.Error.Println(err)
 			}
 		}
+	}
+
+	// Reconcile: copy any snapshots the copy targets are missing (not just the one
+	// just created), healing gaps left by --no-copy or missed runs. Run once for
+	// the whole location rather than per backend. restic copy can't dry-run, so a
+	// dry backup skips it.
+	if opts.Reconcile && !opts.NoCopy && !opts.Dry {
+		errors = append(errors, l.Copy("")...)
 	}
 
 	// After backup hooks
@@ -387,6 +384,62 @@ after:
 		colors.Success.Println("Done")
 	}
 	return errors
+}
+
+// Copy replicates snapshots to the location's copy: targets. A non-empty
+// snapshotID copies just that snapshot (the post-backup case). An empty
+// snapshotID copies every snapshot matching the location tag that the target is
+// missing and skips the rest -- a reconcile that heals gaps left by
+// `backup --no-copy` or missed runs. restic copy is idempotent, so re-running is
+// cheap: it compares snapshot metadata and dedupes blobs, re-transferring nothing
+// already present in the target.
+func (l Location) Copy(snapshotID string) []error {
+	var errs []error
+	if len(l.CopyOption) == 0 {
+		colors.Body.Println("No copy targets configured, nothing to do")
+		return errs
+	}
+	for copyFrom, copyTo := range l.CopyOption {
+		b1, _ := GetBackend(copyFrom)
+		base, err := b1.getEnv()
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		for _, copyToTarget := range copyTo {
+			b2, _ := GetBackend(copyToTarget)
+			colors.Secondary.Println("Copying " + copyFrom + " -> " + copyToTarget)
+			env2, err := b2.getEnv()
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			// Clone per target so the "2"-suffixed destination vars don't leak into
+			// the next target's environment.
+			env := map[string]string{}
+			for k, v := range base {
+				env[k] = v
+			}
+			for k, v := range env2 {
+				env[k+"2"] = v
+			}
+
+			cmd := []string{"copy"}
+			cmd = append(cmd, combineAllOptions("copy", l, b1)...)
+			if snapshotID != "" {
+				cmd = append(cmd, snapshotID)
+			} else {
+				// Reconcile: let restic pick every snapshot for this location the
+				// target is missing.
+				cmd = append(cmd, "--tag", l.getLocationTags())
+			}
+			if _, out, err := ExecuteResticCommand(ExecuteOptions{Envs: env}, cmd...); err != nil {
+				colors.Error.Println(out)
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errs
 }
 
 // resticDiffMessage is a single line of restic's `diff --json` output. Only the
